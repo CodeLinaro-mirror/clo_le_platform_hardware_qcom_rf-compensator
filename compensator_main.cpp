@@ -39,6 +39,7 @@
 #include <pthread.h>
 #include <unistd.h>
 #include <pid_lock.h>
+#include "compensator_log.h"
 #include "compensator.hpp"
 
 #define PID_FILE          ("/var/run/compensator.pid")
@@ -117,10 +118,22 @@ static void parseCommandline(int argc, char *argv[])
  ******************************************************************************/
 static void sigterm_handler(int sig)
 {
+    CP_INFO("Got signal\n");
     c_daemon.stop();
-    std::cout << "Received signal" << std::endl;
 }
 
+static void install_handler(sighandler_t signal_handler)
+{
+    std::array<int, 3> handled_sigs = {SIGHUP, SIGTERM, SIGQUIT};
+    sigset_t blockset;
+
+    sigemptyset(&blockset);
+
+    for (auto i = handled_sigs.begin(); i != handled_sigs.end(); ++i) {
+        sigaddset(&blockset, *i);
+        signal(*i, signal_handler);
+    }
+}
 /*******************************************************************************
  * create a true daemon with no controlling tty. set the working directory
  * and file-system mask.
@@ -149,15 +162,7 @@ int daemonize(sighandler_t signal_handler)
     signal(SIGCHLD, SIG_IGN);
 
     if (NULL != signal_handler) {
-        std::array<int, 3> handled_sigs = {SIGHUP, SIGTERM, SIGQUIT};
-        sigset_t blockset;
-
-        sigemptyset(&blockset);
-
-        for (auto i = handled_sigs.begin(); i != handled_sigs.end(); ++i) {
-            sigaddset(&blockset, *i);
-            signal(*i, signal_handler);
-        }
+        install_handler(signal_handler);
     }
 
     return 0;
@@ -168,16 +173,15 @@ int main(int argc, char *argv[])
     int rc = 0;
     int pid_lock = -1;
     int pid;
-    //pid_t my_pid;
 
     parseCommandline(argc, argv);
 
     /* Are we just stopping the daemon? */
     if (quit) {
-        /* make sure the server exists */
+        /* make sure the daemon exists */
         rc = pidfile_acquire(PID_FILE, &pid, &pid_lock);
         if (EEXIST != rc) {
-            std::cout << "Server not found, probed : " << PID_FILE << std::endl;
+            CP_ERR("daemon not found, probed %s\n", PID_FILE);
             rc = ESRCH;
         } else {
             rc = kill(pid, SIGTERM);
@@ -193,14 +197,15 @@ int main(int argc, char *argv[])
         /* run as daemon. on a successful return the run-time will be in
            daemon process */
         rc = daemonize(sigterm_handler);
-        std::cout << "daemonized" << std::endl;
+    } else {
+        install_handler(sigterm_handler);
     }
 
     if (!rc) {
         /* make sure there is atmost one instance of qcamdaemon */
         rc = pidfile_acquire(PID_FILE, &pid, &pid_lock);
         if (EEXIST == rc) {
-            std::cout << "pid file " << PID_FILE << " locked by " << pid << std::endl;
+            CP_ERR("pid file %s lockd by %d\n", PID_FILE, pid);
             goto bail;
         }
     }

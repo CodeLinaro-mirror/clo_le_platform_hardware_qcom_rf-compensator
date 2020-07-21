@@ -43,6 +43,7 @@
 #include <sys/types.h>
 #include <sys/time.h>
 #include <signal.h>
+#include "compensator_log.h"
 #include "compensator.hpp"
 
 using telux::common::ErrorCode;
@@ -84,6 +85,8 @@ CompensatorDaemon::CompensatorDaemon()
     Fd_[0] = Fd_[1] = -1;
     rxToCount_[0] = rxToCount_[1] = 0;
     clToCount_[0] = clToCount_[1] = 0;
+    CauseCode_[0] = CauseCode_[1] = TerminateCause::DAEMON_STOP;
+    State_[0] = State_[1] = CompensatorState::UNKNOWN;
     stop_ = false;
 }
 
@@ -146,28 +149,28 @@ int CompensatorDaemon::openDevice(int id)
     }
     fd = open(devName, O_RDWR | O_NOCTTY | O_SYNC);
     if (fd < 0) {
-        std::cerr << "Failed to open device: " << devName << std::endl;
+        CP_ERR("Failed to open device %s\n", devName);
         return -1;
     }
     /*disable the clock then enable it, to make sure the clock count is 1*/
     ret = ioctl(fd, MSM_DISABLE_UART_CLOCK, 0);
     ret = ioctl(fd, MSM_ENABLE_UART_CLOCK, 0);
     if (ret < 0){
-        std::cerr << "Failed to enable MSM clock: " << ret << std::endl;
+        CP_ERR("Failed to enable MSM clock\n");
         return -1;
     }
 
     /* Set interface attributes */
     if (tcgetattr(fd, &tty) < 0) {
-        std::cerr << "Error from tcgetattr: " << strerror(errno) << std::endl;
+        CP_ERR("Failed to get interface attribute\n");
         return -1;
     }
     auto bauditer = baudMap_.find(Config_.BaudRate);
     if (bauditer == baudMap_.end()) {
-        std::cerr << "Invalid baud rate: " << Config_.BaudRate << std::endl;
+        CP_ERR("Invalid baudrate: %s\n", Config_.BaudRate.c_str());
         return -1;
     }
-    std::cout << "Opening " << devName << " Baud: " << Config_.BaudRate << std::endl;
+    CP_INFO("Opening %s at %s\n", devName, Config_.BaudRate.c_str());
     auto speed = bauditer->second;
     cfsetospeed(&tty, (speed_t)speed);
     cfsetispeed(&tty, (speed_t)speed);
@@ -190,7 +193,7 @@ int CompensatorDaemon::openDevice(int id)
     tty.c_cc[VTIME] = 10;
 
     if (tcsetattr(fd, TCSANOW, &tty) != 0) {
-        std::cout << "Error from tcsetattr: " << strerror(errno) << std::endl;
+        CP_ERR("Failed to set attribute\n");
         return -1;
     }
 
@@ -207,7 +210,7 @@ int CompensatorDaemon::setupGPIO(int gpio)
             cmd.assign("echo " + std::to_string(gpio) +  " > /sys/class/gpio/export");
             system(cmd.c_str());
         } else {
-            std::cerr << "error when setting up gpio" << std::endl;
+            CP_ERR("Error when setting up GPIO\n");
             return -EIO;
         }
     } else {
@@ -231,6 +234,7 @@ void CompensatorDaemon::powerOnOff(int id, bool on)
     } else {
         writeGPIO(Config_.DrxPonGPIO, (on == true? 1: 0));
     }
+    State_[id] = (on == true) ? CompensatorState::ON : CompensatorState::OFF;
 }
 
 int CompensatorDaemon::init(std::string configFile)
@@ -239,25 +243,25 @@ int CompensatorDaemon::init(std::string configFile)
     if (f.good()) {
         readConfigFile(configFile);
     } else {
-        std::cout << "config file " << configFile << "doesn't exist" << std::endl;
+        CP_ERR("Can't find config file: %s\n", configFile.c_str());
         return -1;
     }
     try {
         Config_.PrxPonGPIO = std::stoi(getConfigValue("PrxPonGPIO"));
     } catch (std::invalid_argument& e) {
-        std::cout << "Invalid or missing config item PrxPonGPIO" << std::endl;
+        CP_ERR("Invalid or missing config item PrxPonGPIO\n");
         return -1;
     }
     try {
         Config_.DrxPonGPIO = std::stoi(getConfigValue("DrxPonGPIO"));
     } catch (std::invalid_argument& e) {
-        std::cout << "Invalid or missing config item DrxPonGPIO" << std::endl;
+        CP_ERR("Invalid or missing config item DrxPonGPIO\n");
         return -1;
     }
     try {
         Config_.AntennaBreakPwrGPIO = std::stoi(getConfigValue("AntennaBreakPwrGPIO"));
     } catch (std::invalid_argument& e) {
-        std::cout << "Invalid or missing config item AntennaBreakPwrGPIO" << std::endl;
+        CP_ERR("Invalid or missing config item AntennaBreakPwrGPIO\n");
         return -1;
     }
     Config_.PrxUartName = getConfigValue("PrxUartName");
@@ -266,7 +270,7 @@ int CompensatorDaemon::init(std::string configFile)
 
     auto baudIter = baudMap_.find(Config_.BaudRate);
     if (baudIter == baudMap_.end()) {
-        std::cerr << "Invalid baud rate in config file" << std::endl;
+        CP_ERR("Invalid baudrate in config file\n");
         return -1;
     }
 
@@ -296,16 +300,27 @@ int CompensatorDaemon::init(std::string configFile)
     if (!getConfigValue("DrxActive").compare("true")) {
         Config_.DrxActive = true;
     }
-    if (!getConfigValue("IsHB").compare("true")) {
-        Config_.isHB = true;
+    std::string band = getConfigValue("Band");
+    if (!band.compare("HB")) {
+        Config_.Band = CompensatorFreq::HB_FREQ;
+    } else if (!band.compare("MB")) {
+        Config_.Band = CompensatorFreq::MB_FREQ;
+    } else if (!band.compare("LB")) {
+        Config_.Band = CompensatorFreq::LB_FREQ;
+    } else {
+        CP_ERR("Invalid Band in config file\n");
+        return -1;
     }
+
+    Config_.MissionModeConfigFilePrx = getConfigValue("MissionModeConfigFilePrx");
+    Config_.MissionModeConfigFileDrx = getConfigValue("MissionModeConfigFileDrx");
     Config_.MissionModeConfigFile = getConfigValue("MissionModeConfigFile");
     Config_.TrainingModeConfigFile = getConfigValue("TrainingModeConfigFile");
     if (Config_.MissionModeConfigFile.empty()) {
-        std::cout << "WARNING: missing MissionModeConfigFile name in config file" << std::endl;
+        CP_INFO("WARNING: missing MissionModeConfigFile name in config file\n");
     }
     if (Config_.TrainingModeConfigFile.empty()) {
-        std::cout << "WARNING: missing TrainingModeConfigFile name in config file" << std::endl;
+        CP_INFO("WARNING: missing TrainingModeConfigFile name in config file\n");
     }
     Config_.TrainingCommand = getConfigValue("TrainingCommand");
 
@@ -333,30 +348,52 @@ void CompensatorDaemon::deinit(void)
         powerOnOff(DRX_ID, false);
     }
 }
-CompensatorStatus CompensatorDaemon::decodeStatus(int id, char *buf)
+CompensatorStatus CompensatorDaemon::decodeStatus(int id, char *buf, bool &condition)
 {
     CompensatorStatus status;
+    std::string sstring;
+    sstring += "Compensator " + std::to_string(id) + ":";
 
-    std::cout << "Compensator " << id << ": ";
     if (IS_VALID(buf) == false) {
-        std::cerr << "Invalid status frame" << std::endl;
+        sstring += ": Invalid status frame";
         status = CompensatorStatus::STATUS_UNKNOWN;
     } else {
         status = static_cast<CompensatorStatus>(buf[0]);
         auto  statusStringIter = statusStringMap_.find(status);
         if (statusStringIter == statusStringMap_.end()) {
-            std::cerr << "Invaid status code:" << buf[0] << std::endl;
+            sstring += ": invalid status code" + std::to_string(buf[0]);
             status = CompensatorStatus::STATUS_UNKNOWN;
         } else {
-            std::cout << statusStringIter->second;
+            sstring += statusStringIter->second;
             switch(status) {
+                case CompensatorStatus::STATUS_OK:
                 case CompensatorStatus::STATUS_COUNT:
                 case CompensatorStatus::STATUS_TEMP:
+                    sstring += ": " + std::to_string(buf[1]);
+                    break;
                 case CompensatorStatus::STATUS_TEMP_OUT_OF_RANGE:
+                    sstring += ": " + std::to_string(buf[1]);
+                    if (Config_.StopOnTemperatureLimit == true) {
+                        condition = true;
+                    }
+                    break;
                 case CompensatorStatus::STATUS_CABLELOSS_OUT_OF_RANGE:
+                    sstring += ": " + std::to_string(buf[1]);
+                    if (Config_.StopOnCableLossLimit == true) {
+                        condition = true;
+                    }
+                    break;
                 case CompensatorStatus::STATUS_TX_POWER_LOW:
+                    sstring += ": " + std::to_string(buf[1]);
+                    if (Config_.StopOnPowerLowLimit == true) {
+                        condition = true;
+                    }
+                    break;
                 case CompensatorStatus::STATUS_TX_POWER_HIGH:
-                    std::cout << ": " << std::to_string(buf[1]);
+                    sstring += ": " + std::to_string(buf[1]);
+                    if (Config_.StopOnPowerHighLimit == true) {
+                        condition = true;
+                    }
                     break;
                 case CompensatorStatus::STATUS_CABLELOSS_DONE_OK:
                     std::cout << std::to_string((int8_t)buf[1]);
@@ -367,6 +404,7 @@ CompensatorStatus CompensatorDaemon::decodeStatus(int id, char *buf)
             std::cout << std::endl;
         }
     }
+    CP_INFO("%s\n", sstring.c_str());
     return status;
 }
 bool CompensatorDaemon::isCablelossReady(CompensatorStatus status)
@@ -380,10 +418,10 @@ void CompensatorDaemon::terminateCableloss(bool stopDaemon)
 {
     callbackPromise_ = std::promise<ErrorCode>();
     if (updateConfiguration(Config_.MissionModeConfigFile)) {
-        std::cout << "Failed to restore mission mode config file" << std::endl;
+        CP_ERR("Failed to restore missiong mode config file\n");
     }
     if (stopDaemon == true) {
-        std::cout << "Stopping daemon..." << std::endl;
+        CP_INFO("Stopping daemon\n");
         stop();
     }
 }
@@ -391,10 +429,12 @@ void CompensatorDaemon::threadMain(int id, bool cableLoss)
 {
     int rdlen;
     char buf[STATUS_FRAME_LEN];
+    bool condition;
     int fd = openDevice(id);
 
     if (fd < 0) {
-        std::cerr << "Compensator " << id << " Device open error" << std::endl;
+        CP_ERR("Compensator %d device open error\n", id);
+        CauseCode_[id] = TerminateCause::DEVICE_ERROR;
         return;
     } else {
         Fd_[id] = fd;
@@ -402,8 +442,8 @@ void CompensatorDaemon::threadMain(int id, bool cableLoss)
 
     /* Send command to compensator to indicate the frequency band we are operating at */
     if (sendCommand(id, CompensatorCommand::COMMAND_FREQ)) {
-        std::cerr << "Compensator " << id << " Failed to send command to compensator " << id
-            << std::endl;
+        CP_ERR("Compensator %d failed to send command to device\n", id);
+        CauseCode_[id] = TerminateCause::DEVICE_ERROR;
         return;
     }
     if (cableLoss == true) {
@@ -414,11 +454,9 @@ void CompensatorDaemon::threadMain(int id, bool cableLoss)
         rdlen = read(fd, buf, 6);
         if (rdlen < 0) {
             if (EINTR == errno) {
-                std::cout << "Compensator " << id << " read interrupted: " << strerror(errno)
-                    << std::endl;;
-                break;
+                CP_ERR("Compensator %d read interrupted\n", id);
             } else {
-                std::cout << "Compensator " << id << " Read error: " << strerror(errno) << std::endl;
+                CP_ERR("Compensator %d read error\n", id);
             }
         } else if (rdlen == 0) {
             rxToCount_[id]++;
@@ -428,51 +466,54 @@ void CompensatorDaemon::threadMain(int id, bool cableLoss)
              */
             if (rxToCount_[id] >= 2*STATUS_REPORT_PERIOD) {
                 if (cableLoss == true && cablelossState_ != CablelossState::COMMAND_COMPLETED) {
-                    std::cout << "Compensator " << id
-                        << " timed out waiting for cable loss message " << id << std::endl;
+                    CP_ERR("Compensator %d timedout waiting for CLM message\n", id);
                     terminateCableloss(true);
+                    continue;
                 } else {
-                    std::cout << "Compensator " << id
-                        << " Lost connection with compensator: " << id << std::endl;
+                    CP_ERR("Compensator %d lost connection with device\n", id);
+                    CauseCode_[id] = TerminateCause::COMM_LOST;
+                    return;
                 }
                 rxToCount_[id] = 0; //reset timeout count
             }
         } else {
             if (rdlen != STATUS_FRAME_LEN) {
-                std::cerr << "Compensator " << id << " Ignore incorrect status frame" << std::endl;
                 continue;
             }
             rxToCount_[id] = 0; //reset timeout count
-            Status_[id] = decodeStatus(id, buf);
+            condition = false;
+            Status_[id] = decodeStatus(id, buf, condition);
+            // If stop condition is met, return immediately
+            if (condition == true) {
+                CauseCode_[id] = TerminateCause::CONDITION_MET;
+                return;
+            }
             if (Status_[id] == CompensatorStatus::STATUS_FREQ_REQUEST) {
                 /* Send HB/LB indication upon request */
                 if (sendCommand(id, CompensatorCommand::COMMAND_FREQ)) {
+                    CauseCode_[id] = TerminateCause::DEVICE_ERROR;
                     return;
                 }
                 continue;
             }
             if (cableLoss == true) {
                 if (isCablelossReady(Status_[id]) == false) {
-                    std::cout << "Compensator " << id << " is not ready for cable loss" << std::endl;
+                    CP_INFO("Compensator %d is not ready for CLM\n", id);
                     terminateCableloss(true);
                     continue;
                 }
                 if (clToCount_[id] >= 5) {
-                    std::cout << "Too many unexpeced status received when performing cable loss"
-                        << std::endl;
+                    CP_INFO("Compensator %d too many unexpected status received for CLM\n", id);
                     terminateCableloss(true);
                     continue;
                 }
                 switch(cablelossState_) {
                     case CablelossState::COMMAND_START:
                         if (sendCommand(id, CompensatorCommand::COMMAND_CABLE_LOSS)) {
-                            std::cout << "Compensator " << id
-                                << " Failed to send command to compensator " << id << std::endl;
+                            CP_ERR("Compensator %d Failed to send command to device\n", id);
                             terminateCableloss(true);
                         } else {
-                            std::cout << "Compensator " << id
-                                << " Sent command to start cable loss measurement to compensator "
-                                << id << std::endl;
+                            CP_INFO("Compensator %d sent command to start CLM\n", id);
                             cablelossState_ = CablelossState::COMMAND_SENT;
                             clToCount_[id] = 0; /*start counting the timeout */
                         }
@@ -483,8 +524,7 @@ void CompensatorDaemon::threadMain(int id, bool cableLoss)
                             system(Config_.TrainingCommand.c_str());
                             cablelossState_ = CablelossState::RESPONSE_RECEIVED;
                         } else if (Status_[id] == CompensatorStatus::STATUS_CABLELOSS_PREPARE_FAIL){
-                            std::cout << "Compensator " << id << " Cableloss prepare failed!"
-                                << std::endl;
+                            CP_ERR("Compensator %d CLM prepare failed\n", id);
                             terminateCableloss(true);
                         } else {
                             /* Received other status code then expected */
@@ -493,10 +533,11 @@ void CompensatorDaemon::threadMain(int id, bool cableLoss)
                         break;
                     case CablelossState::RESPONSE_RECEIVED:
                         if (Status_[id] == CompensatorStatus::STATUS_CABLELOSS_DONE_OK) {
-                            std::cout << "Compensator " << id << " Cableloss succesful!" << std::endl;
+                            CP_INFO("Compensator %d CLM success!\n", id);
                             terminateCableloss(false);
                             cablelossState_ = CablelossState::COMMAND_COMPLETED;
                         } else if (Status_[id] == CompensatorStatus::STATUS_CABLELOSS_DONE_FAIL) {
+                            CP_ERR("Compensator %d CLM failed!\n", id);
                             std::cout << "Compensator " << id << " Cableloss failed!" << std::endl;
                             terminateCableloss(true);
                         } else {
@@ -516,23 +557,22 @@ int CompensatorDaemon::sendCommand(int id, CompensatorCommand cmd)
     char frame[STATUS_FRAME_LEN];
     frame[0] = static_cast<char>(cmd);
     if (cmd ==  CompensatorCommand::COMMAND_FREQ) {
-        frame[1] = Config_.isHB == true ? static_cast<char>(CompensatorFreq::HB_FREQ) :
-            static_cast<char>(CompensatorFreq::LB_FREQ);
+        frame[1] = static_cast<char>(Config_.Band);
     } else if (cmd == CompensatorCommand::COMMAND_CABLE_LOSS) {
         frame[1] = frame[0];
     } else {
-        std::cerr << "Command: " << static_cast<int>(cmd) << " invalid" << std::endl;
+        CP_ERR("Command is invalid\n");
         return -1;
     }
     frame[2] = CSUM(frame);
 
     if (Fd_[id] > 0) {
         if (write(Fd_[id], frame, STATUS_FRAME_LEN) != STATUS_FRAME_LEN) {
-            std::cerr << "Write failed for compensator " << id << std::endl;
+            CP_ERR("Write failed for compensator %d\n", id);
             return -1;
         }
     } else {
-        std::cerr << "Invalid Fd for compensator " << id << std::endl;
+        CP_ERR("Invalid Fd for compensator %d\n", id);
         return -1;
     }
     return 0;
@@ -549,21 +589,21 @@ int CompensatorDaemon::updateConfiguration(std::string configFile)
     // Wait for radio manager to complete initialization
     if (not cv2xRadioManager->isReady()) {
         if (!cv2xRadioManager->onReady().get()) {
-            std::cerr << "Error : C-V2X Radio Manager initialization failed" << std::endl;
+            CP_ERR("C-V2X radio manager init failed\n");
             return EXIT_FAILURE;
         }
     }
 
     if (Status::SUCCESS != cv2xRadioManager->updateConfiguration(configFile,
                  CompensatorDaemon::updateConfigurationCallback)) {
-        std::cout << "Error : request for config file update failed." << std::endl;
+        CP_ERR("Request for config file update failed\n");
         return EXIT_FAILURE;
     }
     if (ErrorCode::SUCCESS != callbackPromise_.get_future().get()) {
-        std::cerr << "Error : failed to update config file." << std::endl;
+        CP_ERR("config file update failed\n");
         return EXIT_FAILURE;
     } else {
-        std::cout << "Configuration updated!" << std::endl;
+        CP_INFO("Configuration udpated\n");
     }
     return 0;
 }
@@ -580,12 +620,47 @@ void CompensatorDaemon::run(bool cableLoss)
     if (Config_.DrxActive == true) {
         Thread_[DRX_ID] = std::thread([this, cableLoss]() { threadMain(DRX_ID, cableLoss);});
     }
-    if (Config_.PrxActive == true) {
-        Thread_[PRX_ID].join();
-    }
-    if (Config_.DrxActive == true) {
-        Thread_[DRX_ID].join();
-    }
+    do {
+        if (State_[PRX_ID] == CompensatorState::ON) {
+            if (stop_ == true) {
+                Thread_[PRX_ID].join();
+                powerOnOff(PRX_ID, false);
+            } else if (CauseCode_[PRX_ID] != TerminateCause::DAEMON_STOP) {
+                //PRX thread terminated for some reason, power it off, and set Tx Diversity to Drx
+                Thread_[PRX_ID].join();
+                powerOnOff(PRX_ID, false);
+                CP_INFO("Prx Compensator Powered OFF\n");
+                if (!Config_.MissionModeConfigFileDrx.empty() && Config_.DrxActive 
+                        && (State_[DRX_ID] == CompensatorState::ON)) {
+                    if (updateConfiguration(Config_.MissionModeConfigFileDrx)) {
+                        CP_ERR("Failed to load config file\n");
+                    } else {
+                        CP_INFO("Tx is on DRX ONLY\n");
+                    }
+                }
+            }
+        }
+        if (State_[DRX_ID] == CompensatorState::ON) {
+            if (stop_ == true) {
+                Thread_[DRX_ID].join();
+                powerOnOff(DRX_ID, false);
+            } else if (CauseCode_[DRX_ID] != TerminateCause::DAEMON_STOP) {
+                //PRX thread terminated for some reason, power it off, and set Tx Diversity to Drx
+                Thread_[DRX_ID].join();
+                powerOnOff(DRX_ID, false);
+                CP_INFO("Drx compensator powered OFF\n");
+                if (!Config_.MissionModeConfigFilePrx.empty() && Config_.PrxActive
+                        && (State_[PRX_ID] == CompensatorState::ON)) {
+                    if (updateConfiguration(Config_.MissionModeConfigFilePrx)) {
+                        CP_ERR("Failed to load config file\n");
+                    } else {
+                        CP_INFO("Tx is on PRX ONLY\n");
+                    }
+                }
+            }
+        }
+        sleep(1);
+    } while(State_[PRX_ID] == CompensatorState::ON || State_[DRX_ID] == CompensatorState::ON);
 }
 
 void CompensatorDaemon::stop(void)

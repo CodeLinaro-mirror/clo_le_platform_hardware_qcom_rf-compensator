@@ -33,7 +33,7 @@
 #include <thread>
 #include <telux/cv2x/Cv2xRadio.hpp>
 
-#define DEFAULT_CONFIG_FILE_NAME "/etc/Compensator.conf"
+#define DEFAULT_CONFIG_FILE_NAME "/etc/compensator.conf"
 
 #define MSM_ENABLE_UART_CLOCK  0x5441
 #define MSM_DISABLE_UART_CLOCK  0x5442
@@ -83,12 +83,17 @@ enum class CablelossState {
 };
 
 enum class CompensatorState {
-    PRESENT = 0,
-    OPEN_CIRCUIT = 1,
-    SHORTED = 2,
-    COMM_LOST = 3
+    UNKNOWN = 0,
+    ON = 1,
+    OFF = 2,
 };
 
+enum class TerminateCause {
+    DAEMON_STOP = 0,
+    DEVICE_ERROR = 1,
+    COMM_LOST = 2,
+    CONDITION_MET = 3,
+};
 
 #define SET_NO_OP(status) (status | STATUS_NO_OP)
 #define IS_NO_OP(status) (status & STATUS_NO_OP)
@@ -98,6 +103,7 @@ enum class CompensatorState {
 enum class CompensatorFreq {
 	HB_FREQ = 0,
 	LB_FREQ = 1,
+    MB_FREQ = 2,
 	UNKNOWN_FREQ
 };
 
@@ -109,6 +115,8 @@ struct CompensatorConfig {
     std::string DrxUartName;
     std::string BaudRate;
     std::string MissionModeConfigFile;
+    std::string MissionModeConfigFilePrx;
+    std::string MissionModeConfigFileDrx;
     std::string TrainingModeConfigFile;
     std::string TrainingCommand;
     bool StopOnTemperatureLimit;
@@ -117,7 +125,7 @@ struct CompensatorConfig {
     bool StopOnPowerHighLimit;
     bool PrxActive;
     bool DrxActive;
-    bool isHB;
+    CompensatorFreq Band;
 };
 
 class CompensatorDaemon
@@ -140,7 +148,7 @@ private:
     int writeGPIO(int gpio, int value);
     void threadMain(int id, bool cableLoss);
     int sendCommand(int id, CompensatorCommand cmd);
-    CompensatorStatus decodeStatus(int id, char *buf);
+    CompensatorStatus decodeStatus(int id, char *buf, bool &condition);
     int updateConfiguration(std::string configFile);
     bool isCablelossReady(CompensatorStatus status);
     void terminateCableloss(bool stopDaemon);
@@ -152,8 +160,9 @@ private:
     int clToCount_[2];
     CompensatorStatus Status_[2];
     CompensatorState State_[2];
+    TerminateCause CauseCode_[2];
     CablelossState cablelossState_;
-    bool stop_;
+    std::atomic<bool> stop_;
     std::map<std::string, int>baudMap_;
     std::map<std::string, std::string> configMap_;
     std::map<CompensatorStatus, std::string> statusStringMap_;

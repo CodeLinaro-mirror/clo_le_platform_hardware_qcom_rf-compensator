@@ -21,3 +21,14 @@ install(TARGETS compensator
 
 install(FILES compensator.conf
         DESTINATION ${CMAKE_INSTALL_PREFIX}/../etc)
+if(WITH_SYSTEMD)
+    install(FILES compensator.service
+                  DESTINATION ${CMAKE_INSTALL_PREFIX}/../lib/systemd/system)
+    install(FILES compensator-clm.service
+                  DESTINATION ${CMAKE_INSTALL_PREFIX}/../lib/systemd/system)
+else()
+    install(FILES start_compensator_le
+            DESTINATION ${CMAKE_INSTALL_PREFIX}/../etc/init.d
+            PERMISSIONS ${EXEC_PERM})
+endif()
+
