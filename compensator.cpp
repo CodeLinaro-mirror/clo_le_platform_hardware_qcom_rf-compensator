@@ -451,7 +451,7 @@ void CompensatorDaemon::threadMain(int id, bool cableLoss)
     }
 
     while(stop_ == false) {
-        rdlen = read(fd, buf, 6);
+        rdlen = read(fd, buf, STATUS_FRAME_LEN);
         if (rdlen < 0) {
             if (EINTR == errno) {
                 CP_ERR("Compensator %d read interrupted\n", id);

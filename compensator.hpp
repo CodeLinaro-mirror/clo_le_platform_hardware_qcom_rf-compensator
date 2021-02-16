@@ -32,11 +32,17 @@
 #include <string>
 #include <thread>
 #include <telux/cv2x/Cv2xRadio.hpp>
+#include <linux/version.h>
 
 #define DEFAULT_CONFIG_FILE_NAME "/etc/compensator.conf"
 
-#define MSM_ENABLE_UART_CLOCK  0x5441
-#define MSM_DISABLE_UART_CLOCK  0x5442
+#if (LINUX_VERSION_CODE >= KERNEL_VERSION(4,9,218))
+	#define MSM_ENABLE_UART_CLOCK  	0x544D
+	#define MSM_DISABLE_UART_CLOCK  0x544E
+#else
+	#define MSM_ENABLE_UART_CLOCK  	0x5441
+	#define MSM_DISABLE_UART_CLOCK  0x5442
+#endif
 
 #define PRxCompensatorPon_GPIO  39
 #define DRxCompensatorPon_GPIO  40
